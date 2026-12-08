@@ -1,0 +1,35 @@
+{
+  "name": "primary-ss2022-ipv4",
+  "server": "203.0.113.10",
+  "server_port": 8388,
+  "method": "2022-blake3-aes-256-gcm",
+  "password": "REPLACE_WITH_32BYTE_BASE64_PSK_FROM_ss2022_keygen=",
+  "local_address": "127.0.0.1",
+  "mixed_port": 7890,
+  "socks_port": 1080,
+  "allow_lan": false,
+  "enable_ipv6_inbound": true,
+  "mode": "global",
+  "system_proxy": false,
+  "tun": false,
+  "dns_remote": "8.8.8.8:53",
+  "dns_direct": "223.5.5.5:53",
+  "servers": [
+    {
+      "name": "backup-ss2022-ipv6",
+      "server": "2001:db8::8388",
+      "server_port": 8388,
+      "method": "2022-blake3-chacha20-poly1305",
+      "password": "REPLACE_WITH_32BYTE_BASE64_PSK_FROM_ss2022_keygen="
+    }
+  ],
+  "rules": [
+    "DOMAIN-SUFFIX,google.com,PROXY",
+    "DOMAIN-SUFFIX,googleapis.com,PROXY",
+    "DOMAIN-SUFFIX,gstatic.com,PROXY",
+    "DOMAIN-SUFFIX,antigravity.google,PROXY",
+    "DOMAIN-SUFFIX,cn,DIRECT",
+    "IP-CIDR,192.168.0.0/16,DIRECT",
+    "FINAL,PROXY"
+  ]
+}
