@@ -20,11 +20,14 @@ typedef struct {
     EVP_CIPHER_CTX *evp;
 } ss_aead_ctx_t;
 
-/* 64-packet bitmap sliding window for UDP anti-replay */
+/* 2048-packet sliding window for UDP anti-replay (64x64=4096-bit ring avoids wrap collision) */
+#define SS2022_REPLAY_WINDOW_SIZE  2048
+#define SS2022_REPLAY_BITMAP_WORDS 64
+
 typedef struct {
     bool initialized;
     uint64_t max_packet_id;
-    uint64_t bitmap;
+    uint64_t bitmap[SS2022_REPLAY_BITMAP_WORDS];
 } ss_replay_window_t;
 
 int  ss_crypto_global_init(void);

@@ -17,12 +17,24 @@ typedef struct {
     void *arg;
 } ss_sig_entry_t;
 
+typedef struct {
+    ss_io_t *w;
+    uint32_t events;
+} coalesced_io_t;
+
 struct ss_loop {
     int kq;
     bool running;
     uintptr_t next_timer_id;
     ss_sig_entry_t sigs[SS_MAX_SIGNALS];
     size_t sig_count;
+
+    /* Active dispatch batch tracked on the loop so ss_io_stop / ss_timer_stop
+       can invalidate pending pointers before the caller frees them (prevents UAF). */
+    ss_timer_t *cur_timers[SS_MAX_EVENTS];
+    size_t cur_timer_count;
+    coalesced_io_t cur_ios[SS_MAX_EVENTS];
+    size_t cur_io_count;
 };
 
 ss_loop_t *ss_loop_create(void) {
@@ -101,7 +113,16 @@ int ss_io_mod(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
 }
 
 void ss_io_stop(ss_loop_t *loop, ss_io_t *w) {
-    if (!loop || !w || !w->active) {
+    if (!loop || !w) {
+        return;
+    }
+    /* Scrub any pending delivery for this watcher in the active batch before caller frees it */
+    for (size_t i = 0; i < loop->cur_io_count; i++) {
+        if (loop->cur_ios[i].w == w) {
+            loop->cur_ios[i].w = NULL;
+        }
+    }
+    if (!w->active) {
         return;
     }
     struct kevent changes[2];
@@ -146,7 +167,16 @@ int ss_timer_start(ss_loop_t *loop, ss_timer_t *t, uint64_t interval_ms, bool re
 }
 
 void ss_timer_stop(ss_loop_t *loop, ss_timer_t *t) {
-    if (!loop || !t || !t->active) {
+    if (!loop || !t) {
+        return;
+    }
+    /* Scrub any pending delivery for this timer in the active batch before caller frees it */
+    for (size_t i = 0; i < loop->cur_timer_count; i++) {
+        if (loop->cur_timers[i] == t) {
+            loop->cur_timers[i] = NULL;
+        }
+    }
+    if (!t->active) {
         return;
     }
     struct kevent ev;
@@ -172,11 +202,6 @@ int ss_loop_on_signal(ss_loop_t *loop, int signo, ss_signal_cb cb, void *arg) {
     return 0;
 }
 
-typedef struct {
-    ss_io_t *w;
-    uint32_t events;
-} coalesced_io_t;
-
 int ss_loop_run(ss_loop_t *loop) {
     if (!loop) {
         return -1;
@@ -194,27 +219,21 @@ int ss_loop_run(ss_loop_t *loop) {
             return -1;
         }
 
-        /* Coalesce READ and WRITE events for the same ss_io_t in a single batch so that
-           if READ callback closes and frees a connection struct, we don't fire a stale WRITE event! */
-        coalesced_io_t io_batch[SS_MAX_EVENTS];
-        size_t io_count = 0;
+        /* Phase 1: Collect all events before invoking any callback so no watcher/timer
+           can be freed mid-collection. */
+        int pending_sigs[SS_MAX_EVENTS];
+        size_t pending_sig_count = 0;
+        loop->cur_timer_count = 0;
+        loop->cur_io_count = 0;
 
         for (int i = 0; i < nev; i++) {
             struct kevent *kev = &events[i];
             if (kev->filter == EVFILT_SIGNAL) {
-                int signo = (int)kev->ident;
-                for (size_t s = 0; s < loop->sig_count; s++) {
-                    if (loop->sigs[s].signo == signo && loop->sigs[s].cb) {
-                        loop->sigs[s].cb(loop, signo, loop->sigs[s].arg);
-                    }
-                }
+                pending_sigs[pending_sig_count++] = (int)kev->ident;
             } else if (kev->filter == EVFILT_TIMER) {
                 ss_timer_t *t = (ss_timer_t *)kev->udata;
                 if (t && t->active) {
-                    if (!t->repeat) {
-                        t->active = false;
-                    }
-                    t->cb(loop, t);
+                    loop->cur_timers[loop->cur_timer_count++] = t;
                 }
             } else if (kev->filter == EVFILT_READ || kev->filter == EVFILT_WRITE) {
                 ss_io_t *w = (ss_io_t *)kev->udata;
@@ -226,27 +245,55 @@ int ss_loop_run(ss_loop_t *loop) {
                 if (kev->flags & EV_ERROR) ev_mask |= SS_EV_ERROR;
 
                 bool merged = false;
-                for (size_t j = 0; j < io_count; j++) {
-                    if (io_batch[j].w == w) {
-                        io_batch[j].events |= ev_mask;
+                for (size_t j = 0; j < loop->cur_io_count; j++) {
+                    if (loop->cur_ios[j].w == w) {
+                        loop->cur_ios[j].events |= ev_mask;
                         merged = true;
                         break;
                     }
                 }
                 if (!merged) {
-                    io_batch[io_count].w = w;
-                    io_batch[io_count].events = ev_mask;
-                    io_count++;
+                    loop->cur_ios[loop->cur_io_count].w = w;
+                    loop->cur_ios[loop->cur_io_count].events = ev_mask;
+                    loop->cur_io_count++;
                 }
             }
         }
 
-        for (size_t j = 0; j < io_count && loop->running; j++) {
-            ss_io_t *w = io_batch[j].w;
-            if (w && w->active && w->cb) {
-                w->cb(loop, w, io_batch[j].events);
+        /* Phase 2: Dispatch signals, then timers, then coalesced IO events.
+           Any ss_io_stop / ss_timer_stop called by an earlier callback scrubs the
+           corresponding entry in cur_ios / cur_timers to NULL, preventing UAF. */
+        for (size_t i = 0; i < pending_sig_count && loop->running; i++) {
+            int signo = pending_sigs[i];
+            for (size_t s = 0; s < loop->sig_count; s++) {
+                if (loop->sigs[s].signo == signo && loop->sigs[s].cb) {
+                    loop->sigs[s].cb(loop, signo, loop->sigs[s].arg);
+                }
             }
         }
+
+        for (size_t i = 0; i < loop->cur_timer_count && loop->running; i++) {
+            ss_timer_t *t = loop->cur_timers[i];
+            loop->cur_timers[i] = NULL;
+            if (t && t->active && t->cb) {
+                if (!t->repeat) {
+                    t->active = false;
+                }
+                t->cb(loop, t);
+            }
+        }
+
+        for (size_t j = 0; j < loop->cur_io_count && loop->running; j++) {
+            ss_io_t *w = loop->cur_ios[j].w;
+            uint32_t ev_mask = loop->cur_ios[j].events;
+            loop->cur_ios[j].w = NULL;
+            if (w && w->active && w->cb) {
+                w->cb(loop, w, ev_mask);
+            }
+        }
+
+        loop->cur_timer_count = 0;
+        loop->cur_io_count = 0;
     }
     return 0;
 }

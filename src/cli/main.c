@@ -45,13 +45,16 @@ static void print_usage(const char *prog) {
         "  -l, --mixed-port <port>    Local Mixed (SOCKS5+HTTP+HTTPS+PAC) port (default: 7890)\n"
         "  -S, --socks-port <port>    Dedicated SOCKS5 (TCP+UDP ASSOCIATE) port (default: 1080, 0=off)\n"
         "  -r, --restart              (launch) Quit running target .app processes first so proxy --env takes effect\n"
+        "      --new                  (launch) Open a new instance of the target .app\n"
         "      --system-proxy         Automatically enable macOS System Proxy (HTTP/HTTPS/SOCKS5 + launchctl)\n"
         "      --pac                  Enable macOS System Proxy in PAC mode\n"
         "      --tun                  Enable macOS utun transparent TUN + Fake-IP DNS (run with sudo)\n"
         "      --mode <mode>          Initial routing mode: global | rule | pac | direct\n"
         "      --allow-lan            Bind local ports on 0.0.0.0 / :: instead of 127.0.0.1 / ::1\n"
         "      --state-dir <dir>      State/socket/log directory (default: ~/.ss2022)\n"
-        "  -v, --verbose              Enable debug logging\n",
+        "  -v, --verbose              Enable debug logging\n"
+        "  -V, --version              Show version information\n"
+        "  -h, --help                 Show this help message\n",
         SS2022_VERSION,
         prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }

@@ -6,17 +6,33 @@
 #include <string.h>
 #include <strings.h>
 
+static bool header_val_contains_token_ci(const char *val, size_t val_len, const char *token) {
+    size_t tlen = strlen(token);
+    if (tlen == 0 || val_len < tlen) return false;
+    for (size_t i = 0; i + tlen <= val_len; i++) {
+        if (strncasecmp(val + i, token, tlen) == 0) {
+            bool left_ok = (i == 0) || val[i - 1] == ' ' || val[i - 1] == '\t' || val[i - 1] == ',' || val[i - 1] == ';';
+            bool right_ok = (i + tlen == val_len) || val[i + tlen] == ' ' || val[i + tlen] == '\t' ||
+                            val[i + tlen] == ',' || val[i + tlen] == ';';
+            if (left_ok && right_ok) return true;
+        }
+    }
+    return false;
+}
+
 /* Returns:
    0  -> need more bytes in rx_buf
    1  -> local HTTP response queued into tx_buf (e.g. /proxy.pac or /health), close after flushing tx_buf
-   2  -> proxy target parsed into out_target and initial upstream bytes placed in out_initial_payload
+   2  -> CONNECT tunnel target parsed into out_target; caller enters opaque streaming
+   3  -> plain HTTP proxy request parsed into out_target + out_initial_payload (headers only) + out_req_info
   -1  -> malformed HTTP request (error response queued if possible) */
 int ss_inbound_handle_http_header(ss_app_ctx_t *app,
                                   ss_buf_t *rx_buf,
                                   ss_buf_t *tx_buf,
                                   ss_addr_t *out_target,
                                   ss_buf_t *out_initial_payload,
-                                  bool *out_close_after_tx) {
+                                  bool *out_close_after_tx,
+                                  ss_http_req_info_t *out_req_info) {
     size_t avail = ss_buf_readable(rx_buf);
     const uint8_t *ptr = ss_buf_read_ptr(rx_buf);
 
@@ -165,7 +181,12 @@ int ss_inbound_handle_http_header(ss_app_ctx_t *app,
         return 1;
     }
 
-    /* Rebuild origin-form HTTP request stripping Proxy-* headers */
+    ss_http_req_info_t rinfo;
+    memset(&rinfo, 0, sizeof(rinfo));
+    rinfo.is_head = (strcasecmp(method, "HEAD") == 0);
+    rinfo.client_wants_close = (strcasecmp(version, "HTTP/1.0") == 0);
+
+    /* Rebuild origin-form HTTP request stripping Proxy-* headers and parsing framing headers */
     char req_line[2300];
     int rlen = snprintf(req_line, sizeof(req_line), "%s %s %s\r\n", method, rel_path, version);
     if (rlen <= 0 || (size_t)rlen >= sizeof(req_line)) {
@@ -182,20 +203,59 @@ int ss_inbound_handle_http_header(ss_app_ctx_t *app,
         if (l == 0) {
             break; /* Final blank line */
         }
-        if (strncasecmp(scan, "Proxy-Connection:", 17) != 0 &&
-            strncasecmp(scan, "Proxy-Authorization:", 20) != 0) {
-            ss_buf_append(out_initial_payload, scan, l);
-            ss_buf_append(out_initial_payload, "\r\n", 2);
+        if (strncasecmp(scan, "Proxy-Connection:", 17) == 0) {
+            const char *v = scan + 17;
+            size_t vl = l - 17;
+            if (header_val_contains_token_ci(v, vl, "close")) {
+                rinfo.client_wants_close = true;
+            } else if (header_val_contains_token_ci(v, vl, "keep-alive")) {
+                rinfo.client_wants_close = false;
+            }
+            scan = next + 2;
+            continue;
         }
+        if (strncasecmp(scan, "Proxy-Authorization:", 20) == 0) {
+            scan = next + 2;
+            continue;
+        }
+        if (strncasecmp(scan, "Connection:", 11) == 0) {
+            const char *v = scan + 11;
+            size_t vl = l - 11;
+            if (header_val_contains_token_ci(v, vl, "close")) {
+                rinfo.client_wants_close = true;
+            } else if (header_val_contains_token_ci(v, vl, "keep-alive")) {
+                rinfo.client_wants_close = false;
+            }
+        } else if (strncasecmp(scan, "Content-Length:", 15) == 0) {
+            const char *v = scan + 15;
+            while (v < next && (*v == ' ' || *v == '\t')) v++;
+            char *endp = NULL;
+            long long cl = strtoll(v, &endp, 10);
+            if (endp == v || cl < 0) {
+                const char *bad = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+                ss_buf_append(tx_buf, bad, strlen(bad));
+                *out_close_after_tx = true;
+                ss_buf_consume(rx_buf, hdr_len);
+                free(hdr_copy);
+                return 1;
+            }
+            rinfo.req_content_length = (int64_t)cl;
+        } else if (strncasecmp(scan, "Transfer-Encoding:", 18) == 0) {
+            if (header_val_contains_token_ci(scan + 18, l - 18, "chunked")) {
+                rinfo.req_chunked = true;
+            }
+        }
+        ss_buf_append(out_initial_payload, scan, l);
+        ss_buf_append(out_initial_payload, "\r\n", 2);
         scan = next + 2;
     }
     ss_buf_append(out_initial_payload, "\r\n", 2);
 
+    /* Consume only the header block; request body or pipelined next request remains in rx_buf */
     ss_buf_consume(rx_buf, hdr_len);
-    if (ss_buf_readable(rx_buf) > 0) {
-        ss_buf_append(out_initial_payload, ss_buf_read_ptr(rx_buf), ss_buf_readable(rx_buf));
-        ss_buf_reset(rx_buf);
+    if (out_req_info) {
+        *out_req_info = rinfo;
     }
     free(hdr_copy);
-    return 2;
+    return 3;
 }

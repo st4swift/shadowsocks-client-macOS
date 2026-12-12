@@ -354,6 +354,41 @@ ss_route_action_t ss_router_decide(const ss_router_t *r, const ss_addr_t *target
     return SS_ACTION_PROXY;
 }
 
+static void js_escape_lower(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t j = 0;
+    for (size_t i = 0; in && in[i] != '\0' && j + 1 < cap; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '\\' || c == '"' || c == '\'') {
+            if (j + 2 >= cap) break;
+            out[j++] = '\\';
+            out[j++] = (char)c;
+        } else if (c == '\n') {
+            if (j + 2 >= cap) break;
+            out[j++] = '\\';
+            out[j++] = 'n';
+        } else if (c == '\r') {
+            if (j + 2 >= cap) break;
+            out[j++] = '\\';
+            out[j++] = 'r';
+        } else if (c == '\t') {
+            if (j + 2 >= cap) break;
+            out[j++] = '\\';
+            out[j++] = 't';
+        } else if (c < 0x20 || c == 0x7F) {
+            if (j + 4 >= cap) break;
+            static const char hex[] = "0123456789abcdef";
+            out[j++] = '\\';
+            out[j++] = 'x';
+            out[j++] = hex[c >> 4];
+            out[j++] = hex[c & 0x0F];
+        } else {
+            out[j++] = (char)tolower(c);
+        }
+    }
+    out[j] = '\0';
+}
+
 int ss_router_generate_pac(const ss_router_t *r,
                            uint16_t mixed_port,
                            uint16_t socks_port,
@@ -399,17 +434,19 @@ int ss_router_generate_pac(const ss_router_t *r,
         const ss_compiled_rule_t *cr = &r->rules[i];
         const char *act_js = (cr->action == SS_ACTION_DIRECT) ? "direct" :
                              (cr->action == SS_ACTION_REJECT) ? "\"PROXY 127.0.0.1:65535\"" : "proxy";
-        char line[512];
+        char esc[512];
+        char line[1200];
+        js_escape_lower(cr->pattern, esc, sizeof(esc));
         if (cr->kind == SS_RULE_DOMAIN_EXACT) {
-            snprintf(line, sizeof(line), "  if (host === \"%s\") return %s;\n", cr->pattern, act_js);
+            snprintf(line, sizeof(line), "  if (host === \"%s\") return %s;\n", esc, act_js);
             ss_buf_append(out_pac, line, strlen(line));
         } else if (cr->kind == SS_RULE_DOMAIN_SUFFIX) {
             snprintf(line, sizeof(line),
                      "  if (host === \"%s\" || dnsDomainIs(host, \".%s\")) return %s;\n",
-                     cr->pattern, cr->pattern, act_js);
+                     esc, esc, act_js);
             ss_buf_append(out_pac, line, strlen(line));
         } else if (cr->kind == SS_RULE_DOMAIN_KEYWORD) {
-            snprintf(line, sizeof(line), "  if (host.indexOf(\"%s\") !== -1) return %s;\n", cr->pattern, act_js);
+            snprintf(line, sizeof(line), "  if (host.indexOf(\"%s\") !== -1) return %s;\n", esc, act_js);
             ss_buf_append(out_pac, line, strlen(line));
         }
     }

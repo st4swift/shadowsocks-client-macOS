@@ -127,6 +127,24 @@ int ss_addr_parse_hostport(ss_addr_t *out, const char *hostport, uint16_t defaul
         }
     }
     if (colons > 1) {
+        struct in6_addr v6_test;
+        if (inet_pton(AF_INET6, hostport, &v6_test) == 1) {
+            return ss_addr_set_host_port(out, hostport, default_port);
+        }
+        /* Handle unbracketed IPv6:port (e.g. "2001:4860:482d:100:::443") sent by some HTTP CONNECT clients */
+        if (last_colon && last_colon > hostport) {
+            size_t len = (size_t)(last_colon - hostport);
+            if (len <= SS2022_MAX_DOMAIN_LEN) {
+                memcpy(host, hostport, len);
+                host[len] = '\0';
+                char *endp = NULL;
+                long p = strtol(last_colon + 1, &endp, 10);
+                if (endp && *endp == '\0' && p > 0 && p <= 65535 &&
+                    inet_pton(AF_INET6, host, &v6_test) == 1) {
+                    return ss_addr_set_host_port(out, host, (uint16_t)p);
+                }
+            }
+        }
         return ss_addr_set_host_port(out, hostport, default_port);
     }
     if (colons == 1 && last_colon) {

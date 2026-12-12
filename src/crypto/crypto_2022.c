@@ -37,6 +37,10 @@ void ss2022_derive_session_subkey(const uint8_t *psk,
                                   size_t salt_len,
                                   uint8_t *out_subkey) {
     uint8_t material[128];
+    if (!psk || !salt || !out_subkey || key_len == 0 || key_len > 64 ||
+        salt_len > 64 || key_len + salt_len > sizeof(material)) {
+        return;
+    }
     memcpy(material, psk, key_len);
     memcpy(material + key_len, salt, salt_len);
     blake3_derive_key_oneshot(SS2022_SESSION_CONTEXT, material, key_len + salt_len, out_subkey, key_len);
@@ -49,10 +53,24 @@ void ss2022_derive_identity_subkey(const uint8_t *ipsk,
                                    size_t salt_len,
                                    uint8_t *out_subkey) {
     uint8_t material[128];
+    if (!ipsk || !salt || !out_subkey || key_len == 0 || key_len > 64 ||
+        salt_len > 64 || key_len + salt_len > sizeof(material)) {
+        return;
+    }
     memcpy(material, ipsk, key_len);
     memcpy(material + key_len, salt, salt_len);
     blake3_derive_key_oneshot(SS2022_IDENTITY_CONTEXT, material, key_len + salt_len, out_subkey, key_len);
     sodium_memzero(material, sizeof(material));
+}
+
+/* Reusable thread-local EVP contexts avoid per-packet heap allocation on the UDP hot path */
+static EVP_CIPHER_CTX *get_tls_evp_ctx(EVP_CIPHER_CTX **slot) {
+    if (!*slot) {
+        *slot = EVP_CIPHER_CTX_new();
+    } else {
+        EVP_CIPHER_CTX_reset(*slot);
+    }
+    return *slot;
 }
 
 int ss2022_aes_ecb_encrypt_block(const uint8_t *key, size_t key_len, const uint8_t in[16], uint8_t out[16]) {
@@ -61,7 +79,8 @@ int ss2022_aes_ecb_encrypt_block(const uint8_t *key, size_t key_len, const uint8
     if (!cipher) {
         return -1;
     }
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    static _Thread_local EVP_CIPHER_CTX *tls_ecb_enc = NULL;
+    EVP_CIPHER_CTX *ctx = get_tls_evp_ctx(&tls_ecb_enc);
     if (!ctx) {
         return -1;
     }
@@ -70,7 +89,6 @@ int ss2022_aes_ecb_encrypt_block(const uint8_t *key, size_t key_len, const uint8
              EVP_CIPHER_CTX_set_padding(ctx, 0) == 1 &&
              EVP_EncryptUpdate(ctx, out, &len, in, 16) == 1 &&
              len == 16;
-    EVP_CIPHER_CTX_free(ctx);
     return ok ? 0 : -1;
 }
 
@@ -80,7 +98,8 @@ int ss2022_aes_ecb_decrypt_block(const uint8_t *key, size_t key_len, const uint8
     if (!cipher) {
         return -1;
     }
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    static _Thread_local EVP_CIPHER_CTX *tls_ecb_dec = NULL;
+    EVP_CIPHER_CTX *ctx = get_tls_evp_ctx(&tls_ecb_dec);
     if (!ctx) {
         return -1;
     }
@@ -89,7 +108,6 @@ int ss2022_aes_ecb_decrypt_block(const uint8_t *key, size_t key_len, const uint8
              EVP_CIPHER_CTX_set_padding(ctx, 0) == 1 &&
              EVP_DecryptUpdate(ctx, out, &len, in, 16) == 1 &&
              len == 16;
-    EVP_CIPHER_CTX_free(ctx);
     return ok ? 0 : -1;
 }
 
@@ -204,7 +222,7 @@ int ss_aead_ctx_init(ss_aead_ctx_t *ctx,
                      const uint8_t *subkey,
                      size_t key_len,
                      bool is_encrypt) {
-    if (!ctx || !subkey) {
+    if (!ctx || !subkey || key_len == 0 || key_len > sizeof(ctx->key)) {
         return -1;
     }
     memset(ctx, 0, sizeof(*ctx));
@@ -382,7 +400,8 @@ int ss_aead_oneshot_encrypt(ss_cipher_type_t cipher,
     if (!evp_cipher) {
         return -1;
     }
-    EVP_CIPHER_CTX *evp = EVP_CIPHER_CTX_new();
+    static _Thread_local EVP_CIPHER_CTX *tls_gcm_enc = NULL;
+    EVP_CIPHER_CTX *evp = get_tls_evp_ctx(&tls_gcm_enc);
     if (!evp) {
         return -1;
     }
@@ -393,7 +412,6 @@ int ss_aead_oneshot_encrypt(ss_cipher_type_t cipher,
              (plain_len == 0 || EVP_EncryptUpdate(evp, out_cipher_and_tag, &outlen, plaintext, (int)plain_len) == 1) &&
              EVP_EncryptFinal_ex(evp, out_cipher_and_tag + outlen, &finallen) == 1 &&
              EVP_CIPHER_CTX_ctrl(evp, EVP_CTRL_GCM_GET_TAG, SS2022_AEAD_TAG_LEN, out_cipher_and_tag + plain_len) == 1;
-    EVP_CIPHER_CTX_free(evp);
     return ok ? 0 : -1;
 }
 
@@ -436,7 +454,8 @@ int ss_aead_oneshot_decrypt(ss_cipher_type_t cipher,
     uint8_t tag_copy[SS2022_AEAD_TAG_LEN];
     memcpy(tag_copy, cipher_and_tag + plain_len, SS2022_AEAD_TAG_LEN);
 
-    EVP_CIPHER_CTX *evp = EVP_CIPHER_CTX_new();
+    static _Thread_local EVP_CIPHER_CTX *tls_gcm_dec = NULL;
+    EVP_CIPHER_CTX *evp = get_tls_evp_ctx(&tls_gcm_dec);
     if (!evp) {
         return -1;
     }
@@ -447,7 +466,6 @@ int ss_aead_oneshot_decrypt(ss_cipher_type_t cipher,
              (plain_len == 0 || EVP_DecryptUpdate(evp, out_plaintext, &outlen, cipher_and_tag, (int)plain_len) == 1) &&
              EVP_CIPHER_CTX_ctrl(evp, EVP_CTRL_GCM_SET_TAG, SS2022_AEAD_TAG_LEN, tag_copy) == 1 &&
              EVP_DecryptFinal_ex(evp, out_plaintext + outlen, &finallen) == 1;
-    EVP_CIPHER_CTX_free(evp);
     return ok ? 0 : -1;
 }
 
@@ -468,30 +486,38 @@ bool ss_replay_window_accept(ss_replay_window_t *win, uint64_t packet_id) {
     if (!win) {
         return false;
     }
+    const uint64_t word_mask = SS2022_REPLAY_BITMAP_WORDS - 1;
     if (!win->initialized) {
+        memset(win->bitmap, 0, sizeof(win->bitmap));
         win->initialized = true;
         win->max_packet_id = packet_id;
-        win->bitmap = 1ULL;
+        win->bitmap[(packet_id >> 6) & word_mask] = 1ULL << (packet_id & 63);
         return true;
     }
     if (packet_id > win->max_packet_id) {
-        uint64_t shift = packet_id - win->max_packet_id;
-        if (shift >= 64) {
-            win->bitmap = 1ULL;
+        uint64_t cur_block = win->max_packet_id >> 6;
+        uint64_t new_block = packet_id >> 6;
+        uint64_t block_diff = new_block - cur_block;
+        if (block_diff >= SS2022_REPLAY_BITMAP_WORDS) {
+            memset(win->bitmap, 0, sizeof(win->bitmap));
         } else {
-            win->bitmap = (win->bitmap << shift) | 1ULL;
+            for (uint64_t b = 1; b <= block_diff; b++) {
+                win->bitmap[(cur_block + b) & word_mask] = 0;
+            }
         }
         win->max_packet_id = packet_id;
+        win->bitmap[new_block & word_mask] |= 1ULL << (packet_id & 63);
         return true;
     }
     uint64_t diff = win->max_packet_id - packet_id;
-    if (diff >= 64) {
+    if (diff >= SS2022_REPLAY_WINDOW_SIZE) {
         return false;
     }
-    uint64_t mask = 1ULL << diff;
-    if (win->bitmap & mask) {
+    uint64_t word_idx = (packet_id >> 6) & word_mask;
+    uint64_t mask = 1ULL << (packet_id & 63);
+    if (win->bitmap[word_idx] & mask) {
         return false; /* duplicate / replay */
     }
-    win->bitmap |= mask;
+    win->bitmap[word_idx] |= mask;
     return true;
 }

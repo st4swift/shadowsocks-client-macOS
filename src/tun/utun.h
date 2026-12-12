@@ -15,6 +15,7 @@ ss_utun_t *ss_utun_start(ss_app_ctx_t *app, ss_fakedns_t *fakedns, char *err, si
 ss_utun_t *ss_utun_attach_fd(ss_app_ctx_t *app, ss_fakedns_t *fakedns, int packet_fd);
 
 const char *ss_utun_ifname(const ss_utun_t *tun);
+void ss_utun_refresh_server_bypass(ss_utun_t *tun);
 void ss_utun_stop(ss_utun_t *tun);
 
 /* Exposed RFC 1071 IPv4 + TCP/UDP checksum utilities for unit testing */

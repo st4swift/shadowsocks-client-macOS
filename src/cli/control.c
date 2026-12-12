@@ -214,6 +214,9 @@ static void handle_control_command(ss_daemon_t *d, const char *cmd_line, ss_buf_
             d->app.cfg->active_node = (size_t)found;
             const ss_node_t *n = ss_config_active_node(d->app.cfg);
             ss_router_update_server(d->app.router, n);
+            if (d->utun) {
+                ss_utun_refresh_server_bypass(d->utun);
+            }
             char out[256];
             snprintf(out, sizeof(out), "OK switched active node to [%zu] %s (%s:%u)\n",
                      (size_t)found, n->name, n->server, n->server_port);
@@ -224,6 +227,114 @@ static void handle_control_command(ss_daemon_t *d, const char *cmd_line, ss_buf_
 
     const char *msg = "ERR unknown control command\n";
     ss_buf_append(resp, msg, strlen(msg));
+}
+
+typedef struct {
+    ss_daemon_t *d;
+    int fd;
+    ss_io_t io;
+    ss_timer_t timer;
+    ss_buf_t rx;
+    ss_buf_t tx;
+    bool handled;
+    bool closing;
+} ctrl_conn_t;
+
+static void ctrl_conn_close(ctrl_conn_t *c) {
+    if (!c || c->closing) return;
+    c->closing = true;
+    ss_timer_stop(c->d->app.loop, &c->timer);
+    if (c->fd >= 0) {
+        ss_io_stop(c->d->app.loop, &c->io);
+        close(c->fd);
+        c->fd = -1;
+    }
+    ss_buf_free(&c->rx);
+    ss_buf_free(&c->tx);
+    free(c);
+}
+
+static void ctrl_conn_timeout_cb(ss_loop_t *loop, ss_timer_t *t) {
+    (void)loop;
+    ctrl_conn_close((ctrl_conn_t *)t->arg);
+}
+
+static int ctrl_conn_flush_tx(ctrl_conn_t *c) {
+    while (ss_buf_readable(&c->tx) > 0) {
+        ssize_t n = send(c->fd, ss_buf_read_ptr(&c->tx), ss_buf_readable(&c->tx), 0);
+        if (n > 0) {
+            ss_buf_consume(&c->tx, (size_t)n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            ss_io_mod(c->d->app.loop, &c->io, SS_EV_WRITE);
+            return 0;
+        } else {
+            return -1;
+        }
+    }
+    return 1; /* Finished flushing */
+}
+
+static void ctrl_conn_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
+    (void)loop;
+    ctrl_conn_t *c = (ctrl_conn_t *)w->arg;
+    if (!c || c->closing) return;
+
+    if (c->handled) {
+        if ((events & SS_EV_WRITE) && ctrl_conn_flush_tx(c) != 0) {
+            ctrl_conn_close(c);
+        } else if (events & (SS_EV_EOF | SS_EV_ERROR)) {
+            ctrl_conn_close(c);
+        }
+        return;
+    }
+
+    if (events & (SS_EV_READ | SS_EV_EOF | SS_EV_ERROR)) {
+        char tmp[512];
+        bool saw_eof = false;
+        while (ss_buf_readable(&c->rx) < 511) {
+            ssize_t n = recv(c->fd, tmp, sizeof(tmp) - 1, 0);
+            if (n > 0) {
+                size_t cap_rem = 511 - ss_buf_readable(&c->rx);
+                size_t take = ((size_t)n < cap_rem) ? (size_t)n : cap_rem;
+                if (ss_buf_append(&c->rx, tmp, take) != 0) {
+                    ctrl_conn_close(c);
+                    return;
+                }
+                if (memchr(ss_buf_read_ptr(&c->rx), '\n', ss_buf_readable(&c->rx)) != NULL) {
+                    break;
+                }
+            } else if (n == 0) {
+                saw_eof = true;
+                break;
+            } else if (errno == EINTR) {
+                continue;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            } else {
+                ctrl_conn_close(c);
+                return;
+            }
+        }
+
+        size_t rlen = ss_buf_readable(&c->rx);
+        bool has_nl = (rlen > 0 && memchr(ss_buf_read_ptr(&c->rx), '\n', rlen) != NULL);
+        if (has_nl || saw_eof || rlen >= 511) {
+            if (rlen == 0) {
+                ctrl_conn_close(c);
+                return;
+            }
+            char cmd[512];
+            memcpy(cmd, ss_buf_read_ptr(&c->rx), rlen);
+            cmd[rlen] = '\0';
+            c->handled = true;
+            handle_control_command(c->d, cmd, &c->tx);
+            if (ctrl_conn_flush_tx(c) != 0) {
+                ctrl_conn_close(c);
+            }
+        }
+    }
 }
 
 static void ctrl_accept_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
@@ -238,31 +349,20 @@ static void ctrl_accept_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
             break;
         }
         ss_set_cloexec(cfd);
+        ss_set_nonblocking(cfd);
         ss_set_nosigpipe(cfd);
-        /* On macOS/BSD, accept() inherits O_NONBLOCK from ctrl_fd; clear O_NONBLOCK so SO_RCVTIMEO works! */
-        int fl = fcntl(cfd, F_GETFL, 0);
-        if (fl >= 0) {
-            fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
-        }
 
-        /* Control requests are local single-line IPC commands; read & reply synchronously with short timeout */
-        struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-        char cmd[512];
-        ssize_t n = recv(cfd, cmd, sizeof(cmd) - 1, 0);
-        if (n > 0) {
-            cmd[n] = '\0';
-            ss_buf_t resp;
-            ss_buf_init(&resp, 1024);
-            handle_control_command(d, cmd, &resp);
-            if (ss_buf_readable(&resp) > 0) {
-                send(cfd, ss_buf_read_ptr(&resp), ss_buf_readable(&resp), 0);
-            }
-            ss_buf_free(&resp);
+        ctrl_conn_t *c = (ctrl_conn_t *)calloc(1, sizeof(*c));
+        if (!c) {
+            close(cfd);
+            continue;
         }
-        close(cfd);
+        c->d = d;
+        c->fd = cfd;
+        ss_buf_init(&c->rx, 512);
+        ss_buf_init(&c->tx, 1024);
+        ss_io_start(d->app.loop, &c->io, cfd, SS_EV_READ, ctrl_conn_io_cb, c);
+        ss_timer_start(d->app.loop, &c->timer, 2000, false, ctrl_conn_timeout_cb, c);
     }
 }
 
@@ -306,8 +406,21 @@ int ss_daemon_control_start(ss_daemon_t *d, char *err, size_t err_len) {
         close(fd);
         return -1;
     }
-    /* Allow non-root CLI status/mode queries even when daemon was started under sudo for --tun */
-    chmod(d->ctrl_sock_path, 0666);
+    /* Restrict control.sock to owner-only (0600); if started under sudo, chown to invoking user */
+    chmod(d->ctrl_sock_path, 0600);
+    if (getuid() == 0) {
+        const char *suid = getenv("SUDO_UID");
+        const char *sgid = getenv("SUDO_GID");
+        if (suid && suid[0] != '\0') {
+            long uid = strtol(suid, NULL, 10);
+            long gid = (sgid && sgid[0] != '\0') ? strtol(sgid, NULL, 10) : -1;
+            if (uid > 0) {
+                if (chown(d->ctrl_sock_path, (uid_t)uid, (gid >= 0) ? (gid_t)gid : (gid_t)-1) != 0) {
+                    LOG_WARN("Failed to chown control.sock to SUDO_UID=%ld", uid);
+                }
+            }
+        }
+    }
 
     d->ctrl_fd = fd;
     ss_io_start(d->app.loop, &d->ctrl_io, fd, SS_EV_READ, ctrl_accept_cb, d);

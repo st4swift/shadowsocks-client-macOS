@@ -6,6 +6,7 @@
 #include <json-c/json.h>
 #include <libproc.h>
 #include <limits.h>
+#include <ifaddrs.h>
 #include <net/if.h>
 #include <signal.h>
 #include <spawn.h>
@@ -96,9 +97,34 @@ int ss_macos_get_primary_egress(char *out_ifname,
     if (v6) CFRelease(v6);
     CFRelease(store);
 
-    /* If PrimaryInterface currently points to a utun device, fall back to en0 */
+    /* If PrimaryInterface currently points to a utun device, dynamically scan for an
+       active UP+RUNNING non-virtual physical interface (handles USB-C/Thunderbolt en5/en7) */
     if (strncmp(ifname, "utun", 4) == 0 || ifname[0] == '\0') {
-        snprintf(ifname, sizeof(ifname), "en0");
+        char found_if[IF_NAMESIZE] = {0};
+        struct ifaddrs *ifap = NULL;
+        if (getifaddrs(&ifap) == 0) {
+            for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+                if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK)) != (IFF_UP | IFF_RUNNING)) {
+                    continue;
+                }
+                if (strncmp(ifa->ifa_name, "en", 2) != 0) continue;
+                if (ifa->ifa_addr->sa_family == AF_INET) {
+                    uint32_t ip = ntohl(((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+                    if ((ip >> 16) == 0xA9FEU) continue; /* skip link-local 169.254.x.x */
+                    snprintf(found_if, sizeof(found_if), "%s", ifa->ifa_name);
+                    break;
+                }
+                if (ifa->ifa_addr->sa_family == AF_INET6 && found_if[0] == '\0') {
+                    const struct in6_addr *a6 = &((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr;
+                    if (!IN6_IS_ADDR_LINKLOCAL(a6)) {
+                        snprintf(found_if, sizeof(found_if), "%s", ifa->ifa_name);
+                    }
+                }
+            }
+            freeifaddrs(ifap);
+        }
+        snprintf(ifname, sizeof(ifname), "%s", found_if[0] ? found_if : "en0");
     }
 
     unsigned int idx = if_nametoindex(ifname);

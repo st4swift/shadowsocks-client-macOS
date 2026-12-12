@@ -56,7 +56,7 @@ ssize_t ss2022_udp_pack_client_packet(ss2022_udp_session_t *sess,
     uint16_t pad_len = (payload_len < 512) ? ss_crypto_random_range(0, 32) : 0;
     uint64_t pkt_id = sess->next_packet_id++;
 
-    uint8_t body_plain[65536];
+    static _Thread_local uint8_t body_plain[65536];
     size_t bpos = 0;
 
     if (node->cipher == SS_CIPHER_2022_BLAKE3_CHACHA20_POLY1305) {
@@ -155,11 +155,13 @@ ssize_t ss2022_udp_unpack_server_packet(ss2022_udp_session_t *sess,
     const ss_node_t *node = sess->node;
     const uint8_t *final_upsk = node->psks[node->psk_count - 1];
 
-    uint8_t body_plain[65536];
+    static _Thread_local uint8_t body_plain[65536];
     size_t plain_len = 0;
     uint64_t srv_session_id = 0;
     uint64_t pkt_id = 0;
     size_t hdr_pos = 0;
+    uint8_t derived_subkey[32] = {0};
+    bool has_derived_subkey = false;
 
     if (node->cipher == SS_CIPHER_2022_BLAKE3_CHACHA20_POLY1305) {
         if (pkt_len < SS2022_XCHACHA_NONCE_LEN + SS2022_AEAD_TAG_LEN + 16 + 19) {
@@ -194,42 +196,36 @@ ssize_t ss2022_udp_unpack_server_packet(ss2022_udp_session_t *sess,
         srv_session_id = ss_read_u64be(sep_plain);
         pkt_id = ss_read_u64be(sep_plain + 8);
 
-        uint8_t subkey[32];
         if (sess->has_server_session && sess->server_session_id == srv_session_id) {
-            memcpy(subkey, sess->server_subkey, node->key_len);
+            memcpy(derived_subkey, sess->server_subkey, node->key_len);
         } else {
-            ss2022_derive_session_subkey(final_upsk, node->key_len, sep_plain, 8, subkey);
+            ss2022_derive_session_subkey(final_upsk, node->key_len, sep_plain, 8, derived_subkey);
+            has_derived_subkey = true;
         }
 
         size_t c_and_t = pkt_len - 16;
         plain_len = c_and_t - SS2022_AEAD_TAG_LEN;
         if (plain_len > sizeof(body_plain)) {
+            sodium_memzero(derived_subkey, sizeof(derived_subkey));
             return -1;
         }
         if (ss_aead_oneshot_decrypt(node->cipher,
-                                    subkey,
+                                    derived_subkey,
                                     node->key_len,
                                     sep_plain + 4,
                                     12,
                                     pkt + 16,
                                     c_and_t,
                                     body_plain) != 0) {
-            sodium_memzero(subkey, sizeof(subkey));
+            sodium_memzero(derived_subkey, sizeof(derived_subkey));
             return -1;
         }
-        /* Only update cached server_session_id AFTER AEAD authentication succeeds! */
-        if (!sess->has_server_session || sess->server_session_id != srv_session_id) {
-            sess->has_server_session = true;
-            sess->server_session_id = srv_session_id;
-            memcpy(sess->server_subkey, subkey, node->key_len);
-            ss_replay_window_init(&sess->server_replay);
-        }
-        sodium_memzero(subkey, sizeof(subkey));
         hdr_pos = 0;
     }
 
-    /* Parse Server-to-Client main header: type(1) || ts(8) || client_session_id(8) || pad_len(2) || pad || addr || payload */
+    /* Validate full Server-to-Client header BEFORE mutating session state or replay window! */
     if (plain_len < hdr_pos + 1 + 8 + 8 + 2) {
+        sodium_memzero(derived_subkey, sizeof(derived_subkey));
         return -1;
     }
     uint8_t msg_type = body_plain[hdr_pos++];
@@ -237,42 +233,45 @@ ssize_t ss2022_udp_unpack_server_packet(ss2022_udp_session_t *sess,
     uint64_t echoed_client_sid = ss_read_u64be(body_plain + hdr_pos); hdr_pos += 8;
     uint16_t pad_len = ss_read_u16be(body_plain + hdr_pos);          hdr_pos += 2;
 
-    if (msg_type != SS2022_UDP_TYPE_SERVER) {
-        return -1;
-    }
-    if (echoed_client_sid != sess->client_session_id) {
-        return -1;
-    }
-    if (!ss2022_validate_timestamp(srv_ts, ss_epoch_sec())) {
-        return -1;
-    }
-
-    if (node->cipher == SS_CIPHER_2022_BLAKE3_CHACHA20_POLY1305) {
-        if (!sess->has_server_session || sess->server_session_id != srv_session_id) {
-            sess->has_server_session = true;
-            sess->server_session_id = srv_session_id;
-            ss_replay_window_init(&sess->server_replay);
-        }
-    }
-    if (!ss_replay_window_accept(&sess->server_replay, pkt_id)) {
-        return -1;
-    }
-
-    if (plain_len < hdr_pos + (size_t)pad_len) {
+    if (msg_type != SS2022_UDP_TYPE_SERVER ||
+        echoed_client_sid != sess->client_session_id ||
+        !ss2022_validate_timestamp(srv_ts, ss_epoch_sec()) ||
+        plain_len < hdr_pos + (size_t)pad_len) {
+        sodium_memzero(derived_subkey, sizeof(derived_subkey));
         return -1;
     }
     hdr_pos += (size_t)pad_len;
 
-    int addr_consumed = ss_addr_decode_socks(out_src, body_plain + hdr_pos, plain_len - hdr_pos);
+    ss_addr_t parsed_src;
+    int addr_consumed = ss_addr_decode_socks(&parsed_src, body_plain + hdr_pos, plain_len - hdr_pos);
     if (addr_consumed <= 0) {
+        sodium_memzero(derived_subkey, sizeof(derived_subkey));
         return -1;
     }
     hdr_pos += (size_t)addr_consumed;
 
     size_t data_len = plain_len - hdr_pos;
     if (data_len > out_cap) {
+        sodium_memzero(derived_subkey, sizeof(derived_subkey));
         return -1;
     }
+
+    /* Commit server session state and check replay window only after all header checks pass */
+    if (!sess->has_server_session || sess->server_session_id != srv_session_id) {
+        sess->has_server_session = true;
+        sess->server_session_id = srv_session_id;
+        if (has_derived_subkey) {
+            memcpy(sess->server_subkey, derived_subkey, node->key_len);
+        }
+        ss_replay_window_init(&sess->server_replay);
+    }
+    sodium_memzero(derived_subkey, sizeof(derived_subkey));
+
+    if (!ss_replay_window_accept(&sess->server_replay, pkt_id)) {
+        return -1;
+    }
+
+    *out_src = parsed_src;
     if (data_len > 0) {
         memcpy(out_payload, body_plain + hdr_pos, data_len);
     }

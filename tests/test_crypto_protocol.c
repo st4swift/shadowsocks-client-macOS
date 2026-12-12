@@ -1,6 +1,7 @@
 #include "blake3.h"
 #include "config/config.h"
 #include "crypto/crypto_2022.h"
+#include "inbound/inbound.h"
 #include "protocol/ss2022_tcp.h"
 #include "protocol/ss2022_udp.h"
 #include "router/router.h"
@@ -209,8 +210,12 @@ static void test_sip022_sip023_crypto(void) {
     assert(ss_replay_window_accept(&win, 10) == false); /* duplicate rejected */
     assert(ss_replay_window_accept(&win, 8)  == true);  /* out-of-order inside window accepted */
     assert(ss_replay_window_accept(&win, 8)  == false); /* replay rejected */
-    assert(ss_replay_window_accept(&win, 100) == true); /* window advances */
-    assert(ss_replay_window_accept(&win, 20) == false); /* >64 behind max rejected */
+    assert(ss_replay_window_accept(&win, 100) == true);  /* window advances */
+    assert(ss_replay_window_accept(&win, 20)  == true);  /* within 2048 window accepted */
+    assert(ss_replay_window_accept(&win, 20)  == false); /* duplicate rejected */
+    assert(ss_replay_window_accept(&win, 2500) == true); /* window advances >2048 */
+    assert(ss_replay_window_accept(&win, 1000) == true); /* 1500 behind max accepted */
+    assert(ss_replay_window_accept(&win, 400) == false); /* >2048 behind max rejected */
     assert(ss2022_validate_timestamp(1000, 1030) == true);
     assert(ss2022_validate_timestamp(1000, 1031) == false);
 
@@ -294,8 +299,48 @@ static void test_uri_router_and_fakedns(void) {
     assert(svcb_len == (ssize_t)sizeof(dns_q));
     assert(ss_read_u16be(dns_r + 6) == 0); /* ANCOUNT == 0 */
 
+    /* PAC JS string escaping & lowercasing */
+    snprintf(cfg.rules[cfg.rule_count++], sizeof(cfg.rules[0]), "DOMAIN,Bad\"\\Host.Example,DIRECT");
+    ss_router_t pac_router;
+    assert(ss_router_init(&pac_router, &cfg) == 0);
+    ss_buf_t pac;
+    ss_buf_init(&pac, 2048);
+    assert(ss_router_generate_pac(&pac_router, 7890, 1080, &pac) == 0);
+    ss_buf_append(&pac, "", 1);
+    assert(strstr((const char *)ss_buf_read_ptr(&pac), "host === \"bad\\\"\\\\host.example\"") != NULL);
+    ss_buf_free(&pac);
+
+    /* Plain HTTP Keep-Alive header parsing must return 3 and preserve pipelined second request in rx_buf */
+    ss_app_ctx_t dummy_app;
+    memset(&dummy_app, 0, sizeof(dummy_app));
+    dummy_app.cfg = &cfg;
+    dummy_app.router = &router;
+    ss_buf_t rx, tx, init_p;
+    ss_buf_init(&rx, 512);
+    ss_buf_init(&tx, 256);
+    ss_buf_init(&init_p, 512);
+    const char *piped =
+        "GET http://host-a.example/one HTTP/1.1\r\nHost: host-a.example\r\nProxy-Connection: keep-alive\r\n\r\n"
+        "GET http://host-b.example/two HTTP/1.1\r\nHost: host-b.example\r\nConnection: close\r\n\r\n";
+    ss_buf_append(&rx, piped, strlen(piped));
+    ss_addr_t t1, t2;
+    bool close1 = false, close2 = false;
+    ss_http_req_info_t info1, info2;
+    assert(ss_inbound_handle_http_header(&dummy_app, &rx, &tx, &t1, &init_p, &close1, &info1) == 3);
+    assert(t1.atyp == SS_ATYP_DOMAIN && strcmp(t1.u.domain, "host-a.example") == 0 && t1.port == 80);
+    assert(!info1.client_wants_close && !info1.req_chunked && info1.req_content_length == 0);
+    assert(ss_buf_readable(&rx) > 0); /* Second request remains intact in rx! */
+    ss_buf_reset(&init_p);
+    assert(ss_inbound_handle_http_header(&dummy_app, &rx, &tx, &t2, &init_p, &close2, &info2) == 3);
+    assert(t2.atyp == SS_ATYP_DOMAIN && strcmp(t2.u.domain, "host-b.example") == 0 && t2.port == 80);
+    assert(info2.client_wants_close);
+    assert(ss_buf_readable(&rx) == 0);
+    ss_buf_free(&rx);
+    ss_buf_free(&tx);
+    ss_buf_free(&init_p);
+
     ss_fakedns_destroy(fakedns);
-    printf("[PASS] ss:// IPv6/SIP023 URI parser, Split-Tunnel Router, and 198.18.0.0/15 Fake-IP DNS\n");
+    printf("[PASS] ss:// IPv6/SIP023 URI parser, Split-Tunnel Router, PAC escaping, HTTP Keep-Alive & Fake-IP DNS\n");
 }
 
 static void stop_loop_timer_cb(ss_loop_t *loop, ss_timer_t *timer) {

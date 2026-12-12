@@ -16,7 +16,14 @@ typedef struct {
     unsigned int phys_ifindex; /* >0 when TUN mode is active so outbound sockets set IP_BOUND_IF / IPV6_BOUND_IF */
 
     ss_fakeip_lookup_fn fakeip_lookup;
+    ss_fakeip_lookup_fn real_ip_lookup;
     void *fakeip_ctx;
+
+    void (*on_network_reset)(void *ctx);
+    void *on_network_reset_ctx;
+
+    void (*on_route_error)(void *ctx);
+    void *on_route_error_ctx;
 
     uint64_t active_tcp_tunnels;
     uint64_t total_tcp_connections;
@@ -51,6 +58,7 @@ ss_upstream_tcp_t *ss_upstream_tcp_open(ss_app_ctx_t *app,
 int    ss_upstream_tcp_send(ss_upstream_tcp_t *up, const uint8_t *data, size_t len);
 size_t ss_upstream_tcp_queued_bytes(const ss_upstream_tcp_t *up);
 bool   ss_upstream_tcp_is_congested(const ss_upstream_tcp_t *up);
+void   ss_upstream_tcp_set_read_paused(ss_upstream_tcp_t *up, bool paused);
 void   ss_upstream_tcp_close(ss_upstream_tcp_t *up);
 
 ss_upstream_udp_t *ss_upstream_udp_open(ss_app_ctx_t *app,
@@ -66,5 +74,8 @@ void ss_upstream_udp_close(ss_upstream_udp_t *up);
 
 /* Helper to bind an outbound fd to phys_ifindex (skipping loopback destinations) */
 void ss_bind_socket_to_phys_if(int fd, const struct sockaddr *dst_sa, unsigned int phys_ifindex);
+
+/* Flush in-memory DNS cache (called on macOS sleep/wake or network interface changes) */
+void ss_outbound_clear_dns_cache(void);
 
 #endif /* SS2022_OUTBOUND_H */

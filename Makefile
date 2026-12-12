@@ -1,5 +1,5 @@
 CC      := cc
-CFLAGS  := -std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration \
+CFLAGS  := -std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration -MMD -MP \
            -Iinclude -Isrc -Ithird_party/blake3 \
            -I/opt/homebrew/opt/openssl/include \
            -I/opt/homebrew/opt/libsodium/include \
@@ -40,6 +40,7 @@ CLI_SRCS := \
 
 CORE_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(CORE_SRCS))
 CLI_OBJS  := $(patsubst %.c,$(OBJ_DIR)/%.o,$(CLI_SRCS))
+DEPS      := $(CORE_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(OBJ_DIR)/tests/ss2022_test_server.d $(OBJ_DIR)/tests/test_crypto_protocol.d
 
 .PHONY: all test clean install
 
@@ -70,3 +71,5 @@ clean:
 
 install: $(BIN_DIR)/ss2022
 	install -m 0755 $(BIN_DIR)/ss2022 /usr/local/bin/ss2022
+
+-include $(DEPS)
