@@ -9,9 +9,9 @@
   "socks_port": 1080,
   "allow_lan": false,
   "enable_ipv6_inbound": true,
-  "mode": "global",
-  "system_proxy": false,
-  "tun": false,
+  "mode": "rule",
+  "system_proxy": true,
+  "tun": true,
   "dns_remote": "8.8.8.8:53",
   "dns_direct": "223.5.5.5:53",
   "servers": [
@@ -24,6 +24,12 @@
     }
   ],
   "rules": [
+    "DOMAIN-SUFFIX,ip138.com,DIRECT",
+    "DOMAIN-SUFFIX,qq.com,DIRECT",
+    "DOMAIN-SUFFIX,baidu.com,DIRECT",
+    "DOMAIN-SUFFIX,163.com,DIRECT",
+
+    "DOMAIN,ipv4.testipv6.cn,PROXY",
     "DOMAIN-SUFFIX,google.com,PROXY",
     "DOMAIN-SUFFIX,googleapis.com,PROXY",
     "DOMAIN-SUFFIX,gstatic.com,PROXY",
